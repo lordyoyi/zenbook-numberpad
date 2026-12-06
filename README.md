@@ -31,8 +31,8 @@ approach found here was contributed back to that driver (see Upstream status).
 ## Using it
 
 - **Turn on / off:** rest a finger on the top-right icon for about half a second.
-- **Type:** tap a key. Drags, two-finger scroll and physical clicks keep working
-  as pointer input while the NumberPad is on.
+- **Type:** tap a key (hold Backspace to auto-repeat). Drags, two-finger scroll
+  and physical clicks keep working as pointer input while the NumberPad is on.
 - **Brightness:** tap the top-left icon to cycle through four levels.
 
 ## Install
@@ -109,7 +109,6 @@ Needs the kernel headers (`linux-omarchy-headers` / `linux-headers`), `curl`,
 
 - Digits, `.` and `%` are typed with main-block keycodes so they do not depend
   on NumLock; correct on us/es/latam layouts, not on AZERTY.
-- No auto-repeat when holding backspace.
 - Grid margins were borrowed from the UX3405MA layout of `asus-numberpad-driver`;
   every key maps correctly, but the edges are not measured.
 

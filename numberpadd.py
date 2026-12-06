@@ -24,6 +24,8 @@ TOUCHPAD_NAME = "ASUP1415:00 093A:300C Touchpad"
 
 HOLD_SECONDS = 0.6        # hold on the top-right icon to toggle
 TAP_MAX_SECONDS = 0.5     # longer stationary touches type nothing
+BKSP_REPEAT_DELAY = 0.45  # hold on backspace before auto-repeat starts
+BKSP_REPEAT_INTERVAL = 0.06  # interval between repeated backspaces
 RESUME_POLL_SECONDS = 2   # while on, how often to check for a resume from suspend
 MOVE_THRESHOLD = 120      # device units (pad is 3996 x 2242); beyond this a touch is a pointer drag
 ICON_W, ICON_H = 300, 250  # corner icon hit boxes
@@ -35,7 +37,7 @@ LED_SYSFS = "/sys/class/leds/asus::numberpad/brightness"  # present with the hid
 
 # ---- linux input constants --------------------------------------------------
 EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
-SYN_REPORT = 0
+SYN_REPORT, SYN_DROPPED = 0, 3
 ABS_X, ABS_Y = 0x00, 0x01
 ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x2F, 0x35, 0x36, 0x39
 BTN_LEFT, BTN_TOUCH = 0x110, 0x14A
@@ -60,6 +62,10 @@ EVIOCGRAB = 0x40044590
 
 def EVIOCGABS(axis):
     return 0x80184540 + axis
+
+
+def EVIOCGMTSLOTS(length):
+    return 0x8000450A | (length << 16)
 
 
 UI_DEV_CREATE, UI_DEV_DESTROY = 0x5501, 0x5502
@@ -90,7 +96,7 @@ def find_event_node():
 def find_hidraw():
     for dev in glob.glob(f"/sys/bus/hid/devices/{HID_ID}.*/hidraw/hidraw*"):
         return "/dev/" + os.path.basename(dev)
-    sys.exit(f"no hidraw node for {HID_ID}")
+    raise FileNotFoundError(f"no hidraw node for {HID_ID}")
 
 
 # ---- backlight --------------------------------------------------------------
@@ -156,6 +162,7 @@ class Touch:
         self.started = False    # tracking id already sent to the virtual touchpad
         self.ended = False
         self.consumed = False   # already acted on, or a physical click happened
+        self.next_repeat = None  # next monotonic deadline for held-backspace repeat
 
 
 class NumberPad:
@@ -168,6 +175,7 @@ class NumberPad:
             buf = bytearray(24)
             fcntl.ioctl(self.src, EVIOCGABS(axis), buf)
             absinfo[axis] = bytes(buf)
+        slot_val, _, slot_max, *_ = struct.unpack("6i", absinfo[ABS_MT_SLOT])
         _, _, self.max_x, *_ = struct.unpack("6i", absinfo[ABS_X])
         _, _, self.max_y, *_ = struct.unpack("6i", absinfo[ABS_Y])
 
@@ -178,11 +186,14 @@ class NumberPad:
 
         self.active = False     # LEDs on, grid live
         self.grabbed = False
+        self.dropped = False    # waiting for next SYN_REPORT after SYN_DROPPED
         self.level = len(BRIGHTNESS) - 1
-        self.slot = 0
+        self.num_slots = slot_max + 1
+        self.slot = slot_val
         self.touches = {}       # slot -> Touch
         self.last_pos = {}      # slot -> (x, y); the kernel omits unchanged coordinates on a new touch
         self.click = 0
+        self._sync_mt_positions()
 
     # -- geometry
     def zone_at(self, x, y):
@@ -210,7 +221,10 @@ class NumberPad:
 
     def cycle_brightness(self):
         self.level = (self.level + 1) % len(BRIGHTNESS)
-        self.backlight.set(BRIGHTNESS[self.level])
+        try:
+            self.backlight.set(BRIGHTNESS[self.level])
+        except OSError as e:
+            print(f"backlight: {e}", file=sys.stderr)
         log(f"brightness {BRIGHTNESS[self.level]}")
 
     def type_key(self, code):
@@ -234,8 +248,68 @@ class NumberPad:
         except OSError as e:
             print(f"grab: {e}", file=sys.stderr)
 
+    def _read_slot(self):
+        buf = bytearray(24)
+        fcntl.ioctl(self.src, EVIOCGABS(ABS_MT_SLOT), buf)
+        return struct.unpack("6i", buf)[0]
+
+    def _sync_mt_positions(self):
+        if self.num_slots <= 0:
+            return
+        try:
+            fmt = "I" + "i" * self.num_slots
+            req = EVIOCGMTSLOTS(struct.calcsize(fmt))
+            xs = bytearray(struct.pack(fmt, ABS_MT_POSITION_X, *([0] * self.num_slots)))
+            ys = bytearray(struct.pack(fmt, ABS_MT_POSITION_Y, *([0] * self.num_slots)))
+            fcntl.ioctl(self.src, req, xs)
+            fcntl.ioctl(self.src, req, ys)
+            xvals = struct.unpack(fmt, xs)[1:]
+            yvals = struct.unpack(fmt, ys)[1:]
+            for s in range(self.num_slots):
+                self.last_pos[s] = (xvals[s], yvals[s])
+        except OSError as e:
+            log(f"sync_mt_positions: {e}")
+
+    def reset_touches(self):
+        """Release any active virtual touches/clicks and forget tracked fingers.
+
+        Used on SYN_DROPPED, suspend/resume, device errors, and shutdown so a
+        missed lift event can never leave phantom fingers or a stuck EVIOCGRAB.
+        """
+        dirty = False
+        for s, t in self.touches.items():
+            if t.started:
+                self.pad.emit(EV_ABS, ABS_MT_SLOT, s)
+                self.pad.emit(EV_ABS, ABS_MT_TRACKING_ID, -1)
+                dirty = True
+        if dirty or self.click:
+            self.pad.emit(EV_KEY, BTN_TOUCH, 0)
+            for btn in BTN_TOOL:
+                self.pad.emit(EV_KEY, btn, 0)
+            self.pad.emit(EV_KEY, BTN_LEFT, 0)
+            self.pad.syn()
+        self.touches.clear()
+        self.click = 0
+
     # -- event handling
     def handle(self, etype, code, value):
+        if etype == EV_SYN and code == SYN_DROPPED:
+            print("numberpadd: SYN_DROPPED, resetting touch state", file=sys.stderr, flush=True)
+            self.reset_touches()
+            self.dropped = True
+            self.sync_grab()
+            return
+        if self.dropped:
+            if etype == EV_SYN and code == SYN_REPORT:
+                self.dropped = False
+                try:
+                    self.slot = self._read_slot()
+                except OSError as e:
+                    log(f"read_slot: {e}")
+                self._sync_mt_positions()
+                self.sync_grab()
+                log("syn_dropped recovered")
+            return
         if etype == EV_ABS:
             if code == ABS_MT_SLOT:
                 self.slot = value
@@ -257,6 +331,7 @@ class NumberPad:
             if value:
                 for t in self.touches.values():
                     t.consumed = True
+                    t.next_repeat = None
         elif etype == EV_SYN and code == SYN_REPORT:
             self.frame()
 
@@ -289,6 +364,8 @@ class NumberPad:
         for s, t in self.touches.items():
             if not t.pointer or t.x is None or t.y is None:
                 continue
+            if t.ended and not t.started:
+                continue
             self.pad.emit(EV_ABS, ABS_MT_SLOT, s)
             if not t.started:
                 self.pad.emit(EV_ABS, ABS_MT_TRACKING_ID, t.tid)
@@ -308,20 +385,37 @@ class NumberPad:
         self.pad.emit(EV_KEY, BTN_LEFT, self.click)
         self.pad.syn()
 
-    def check_hold(self):
-        """Toggle when a finger has rested on the top-right icon long enough.
+    def check_timers(self):
+        """Handle held-finger timers: top-right toggle and Backspace auto-repeat.
         Returns seconds until the next deadline, or None."""
         now = time.monotonic()
         wait = None
         for t in self.touches.values():
-            if t.zone != "toggle" or t.pointer or t.consumed or t.ended:
+            if t.pointer or t.ended:
                 continue
-            left = t.t0 + HOLD_SECONDS - now
-            if left <= 0:
-                t.consumed = True
-                self.set_active(not self.active)
-            else:
-                wait = left if wait is None else min(wait, left)
+            if t.zone == "toggle" and not t.consumed:
+                left = t.t0 + HOLD_SECONDS - now
+                if left <= 0:
+                    t.consumed = True
+                    self.set_active(not self.active)
+                else:
+                    wait = left if wait is None else min(wait, left)
+            elif self.active and self.grabbed and t.zone == ("key", BKSP):
+                if t.next_repeat is None and not t.consumed:
+                    left = t.t0 + BKSP_REPEAT_DELAY - now
+                    if left <= 0:
+                        t.consumed = True
+                        self.type_key(BKSP)
+                        t.next_repeat = now + BKSP_REPEAT_INTERVAL
+                        left = BKSP_REPEAT_INTERVAL
+                    wait = left if wait is None else min(wait, left)
+                elif t.next_repeat is not None:
+                    left = t.next_repeat - now
+                    if left <= 0:
+                        self.type_key(BKSP)
+                        t.next_repeat = now + BKSP_REPEAT_INTERVAL
+                        left = BKSP_REPEAT_INTERVAL
+                    wait = left if wait is None else min(wait, left)
         return wait
 
     @staticmethod
@@ -330,11 +424,20 @@ class NumberPad:
         return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
 
     def check_resume(self):
-        """Re-apply the LED state after a resume. Short s2idle suspends keep it,
-        but a sleep that powers the touchpad down would leave a dark pad that types."""
+        """Clear any stale touches and re-apply the LED state after a resume.
+        Short s2idle suspends keep it, but a sleep that powers the touchpad down
+        would leave a dark pad that types or orphan fingers that block ungrab."""
         asleep = self.suspended_seconds()
         if asleep - self.asleep > 1:
             log("resumed from suspend")
+            self.dropped = False
+            self.reset_touches()
+            try:
+                self.slot = self._read_slot()
+            except OSError as e:
+                log(f"read_slot on resume: {e}")
+            self._sync_mt_positions()
+            self.sync_grab()
             if self.active:
                 self.set_active(True)
         self.asleep = asleep
@@ -344,7 +447,7 @@ class NumberPad:
         self.asleep = self.suspended_seconds()
         while True:
             self.check_resume()
-            timeout = self.check_hold()
+            timeout = self.check_timers()
             if self.active:
                 # wake up regularly so a resume is noticed without waiting for a touch
                 timeout = RESUME_POLL_SECONDS if timeout is None else min(timeout, RESUME_POLL_SECONDS)
@@ -354,20 +457,46 @@ class NumberPad:
                 data = os.read(self.src, EVENT.size * 64)
             except BlockingIOError:
                 continue
+            except OSError as e:
+                print(f"numberpadd: input read error ({e}), exiting for restart", file=sys.stderr, flush=True)
+                self.cleanup()
+                sys.exit(1)
+            if not data:
+                print("numberpadd: input EOF, exiting for restart", file=sys.stderr, flush=True)
+                self.cleanup()
+                sys.exit(1)
             for off in range(0, len(data) - EVENT.size + 1, EVENT.size):
                 _, _, etype, code, value = EVENT.unpack_from(data, off)
                 self.handle(etype, code, value)
 
-    def shutdown(self, *_):
+    def cleanup(self):
         try:
+            self.reset_touches()
             if self.grabbed:
-                fcntl.ioctl(self.src, EVIOCGRAB, 0)
+                try:
+                    fcntl.ioctl(self.src, EVIOCGRAB, 0)
+                except OSError:
+                    pass
+                self.grabbed = False
             if self.active:
-                self.backlight.set(0)
+                try:
+                    self.backlight.set(0)
+                except OSError as e:
+                    print(f"backlight: {e}", file=sys.stderr)
         finally:
-            self.kbd.close()
-            self.pad.close()
-            sys.exit(0)
+            for dev in (self.kbd, self.pad):
+                try:
+                    dev.close()
+                except OSError:
+                    pass
+            try:
+                os.close(self.src)
+            except OSError:
+                pass
+
+    def shutdown(self, *_):
+        self.cleanup()
+        sys.exit(0)
 
 
 if __name__ == "__main__":

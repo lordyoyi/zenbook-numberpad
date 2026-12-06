@@ -5,6 +5,13 @@ Description=ASUS Zenbook UX3405CA NumberPad daemon
 ExecStart=/usr/local/bin/numberpadd
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=5
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectControlGroups=yes
 
 [Install]
 WantedBy=multi-user.target
